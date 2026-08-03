@@ -8,6 +8,9 @@ import zxingcpp
 import pyrealsense2 as rs
 from rembg import remove, new_session
 
+
+
+
 # ============================================================
 # DropGuard -- integrated pipeline
 # - rembg (U2Net) segments the package regardless of background clutter
