@@ -1,0 +1,8 @@
+Parcel_ID,Status,Weight
+PKG001,delivered,1.2
+PKG002,delivered,0.85
+PKG003,delivered,2.1
+PKG004,expected,1.5
+PKG34,expected,2.3
+PKG005,delivered,1.2
+PKG007,expected,1.25
