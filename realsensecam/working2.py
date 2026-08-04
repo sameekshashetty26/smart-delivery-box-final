@@ -6,82 +6,47 @@ import numpy as np
 from math import hypot
 import zxingcpp
 import pyrealsense2 as rs
+from rembg import remove, new_session
 
 # ============================================================
-# DropGuard -- integrated pipeline
-# - object mask comes straight from the RealSense depth stream:
-#   anything sitting closer to the camera than the empty belt is
-#   "the package" -- no AI segmentation needed
+# DropGuard -- RealSense + rembg pipeline
+# - rembg (U2Net) segments the package from the RealSense color stream,
+#   regardless of background clutter
+# - real-world width/length come from the camera's own intrinsics +
+#   depth at the object (no manual pixel/cm calibration needed)
+# - real-world height comes from RealSense depth: BELT_DISTANCE_M minus
+#   the object's measured depth
+# - depth is also used to strip shadows out of the rembg mask (a shadow
+#   has color contrast but no height off the belt)
 # - QR is detected every frame; its region is masked OUT of the object
 #   mask so it's never mistaken for the package itself
 # - On a scan interval, looks up the scanned parcel ID in parcels.csv,
 #   checks measured weight against expected weight (tolerance), computes
-#   volume from L x W x (RealSense depth height), and flags density outliers
+#   volume from L x W x H, and flags density outliers
 # ============================================================
 
-CALFILE = "calibration.csv"
 PARCEL_CSV = "parcels.csv"
-
-def load_calibration():
-    if os.path.isfile(CALFILE):
-        with open(CALFILE) as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        return float(line)
-                    except ValueError:
-                        pass
-    return None
-
-def save_calibration(px_per_cm):
-    with open(CALFILE, 'w') as f:
-        f.write(f"{px_per_cm}\n")
 
 def dist(p1, p2):
     return hypot(p1[0] - p2[0], p1[1] - p2[1])
 
-DEFAULT_PIXELS_PER_CM = 15.0
-pixels_per_cm = load_calibration() or DEFAULT_PIXELS_PER_CM
-
-# ----------------------------
-# Click calibration state
-# ----------------------------
-config_mode = False
-cal_click_1 = None
-
-def mouse_event(event, x, y, flags, param):
-    global cal_click_1, config_mode, pixels_per_cm
-    if not config_mode or event != cv2.EVENT_LBUTTONDOWN:
-        return
-    if cal_click_1 is None:
-        cal_click_1 = (x, y)
-        print("CONFIG: first point set. Click the second point.")
-    else:
-        p2 = (x, y)
-        px_dist = dist(cal_click_1, p2)
-        try:
-            real_cm = float(input("Enter real-world distance between the two points, in cm: "))
-            pixels_per_cm = px_dist / real_cm
-            save_calibration(pixels_per_cm)
-            print(f"Calibrated: {pixels_per_cm:.2f} px/cm (saved to {CALFILE})")
-        except ValueError:
-            print("Invalid number, calibration cancelled.")
-        config_mode = False
-        cal_click_1 = None
-
 MIN_AREA_PERCENT = 0.20
-QR_MASK_PAD_PX = 15   # padding around QR polygon so its edges don't leak into the object mask
+DOWNSCALE_WIDTH = 320
+QR_MASK_PAD_PX = 15   # padding around QR polygon so its blurred edges don't leak into the object mask
 
-# depth band (meters) that counts as "something is on the belt" --
-# anything nearer than (BELT_DISTANCE_M - NEAR_MARGIN_M) and farther than
-# MIN_OBJECT_DISTANCE_M gets included in the mask. Tune these once you
-# have the real belt set up.
-NEAR_MARGIN_M = 0.02
-MIN_OBJECT_DISTANCE_M = 0.05
+# plausible parcel size bounds (cm) -- filters out obvious bad reads
+# (depth dropouts, noise blobs) before they're shown or used
+MIN_DIM_CM = 1.0
+MAX_DIM_CM = 100.0
 
 # ----------------------------
-# EMA tracking (same as before)
+# rembg session (loaded once)
+# ----------------------------
+print("Loading rembg model (first run downloads weights)...")
+rembg_session = new_session("u2netp")
+
+# ----------------------------
+# EMA tracking
 # ----------------------------
 SMOOTH_ALPHA = 0.35
 tracked = {}
@@ -141,7 +106,7 @@ DENSITY_MAX = 3.0
 
 # ----------------------------
 # RealSense setup (color + depth, aligned so depth pixels line up
-# with the color image)
+# with the color image we're running rembg/contours on)
 # ----------------------------
 pipeline = rs.pipeline()
 rs_cfg = rs.config()
@@ -154,23 +119,50 @@ except RuntimeError as e:
     raise RuntimeError(f"Could not start RealSense camera: {e}")
 
 align = rs.align(rs.stream.color)
+depth_scale = profile.get_device().first_depth_sensor().get_depth_scale()
 
-depth_sensor = profile.get_device().first_depth_sensor()
-depth_scale = depth_sensor.get_depth_scale()  # raw depth units -> meters
+# let auto-exposure settle before trusting any depth reads
+for _ in range(10):
+    pipeline.wait_for_frames()
+
+# color camera intrinsics -- fx/fy (focal length in pixels) lets us turn a
+# pixel-space box size into a real-world cm size using the object's depth,
+# no manual click-and-type calibration needed.
+color_intrinsics = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
+FX = color_intrinsics.fx
+FY = color_intrinsics.fy
 
 # distance from the camera straight down to the empty belt/table, in meters.
-# measure this once with nothing on the belt (RealSense viewer, or just
-# print depth_frame.get_distance(cx, cy) at the center pixel) and set it here.
-BELT_DISTANCE_M = 0.50
+# measured with height.py (belt empty, several readings averaged).
+BELT_DISTANCE_M = 0.4213
+
+# how far above the belt something has to be (in meters) to count as an
+# object rather than a shadow / depth noise
+MIN_HEIGHT_M = 0.01
+
+def get_avg_distance(depth_frame, cx, cy, radius=5):
+    """Average depth over a small patch around (cx, cy), skipping dropout
+    (0.0) pixels. Much more stable than a single-pixel read."""
+    vals = []
+    h, w = depth_frame.get_height(), depth_frame.get_width()
+    for dx in range(-radius, radius + 1):
+        for dy in range(-radius, radius + 1):
+            x, y = cx + dx, cy + dy
+            if 0 <= x < w and 0 <= y < h:
+                d = depth_frame.get_distance(x, y)
+                if d > 0:
+                    vals.append(d)
+    return sum(vals) / len(vals) if vals else 0.0
 
 framename = "DropGuard"
 cv2.namedWindow(framename)
-cv2.setMouseCallback(framename, mouse_event)
 
-print("Press 'c' to calibrate (click two points a known distance apart, then type cm).")
 print("Press '-'/'=' to adjust min area percent.")
 print("Press 'q' to quit.")
 
+frame_skip = 0
+SKIP_N = 2   # run rembg every Nth frame -- it's the expensive step
+last_result_frame = None
 scan_interval = 3
 last_scan_time = 0
 
@@ -178,6 +170,7 @@ last_scan_time = 0
 # object -- used by the scan-interval check below
 current_length_cm = 0.0
 current_width_cm = 0.0
+current_height_cm = 0.0
 current_center_px = None
 
 while True:
@@ -188,14 +181,13 @@ while True:
     if not color_frame or not depth_frame:
         continue
     frame = np.asanyarray(color_frame.get_data())
-    depth_image = np.asanyarray(depth_frame.get_data()) * depth_scale  # now in meters
 
     h_frame, w_frame = frame.shape[:2]
     frame_area = h_frame * w_frame
 
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-    # ---- QR detection every frame ----
+    # ---- QR detection every frame (cheap compared to rembg) ----
     qr_result = zxingcpp.read_barcode(gray)
     qr_mask_pts = None
     if qr_result:
@@ -207,64 +199,99 @@ while True:
             [pos.bottom_left.x, pos.bottom_left.y],
         ], dtype=np.int32)
 
+    frame_skip += 1
+    run_rembg = (frame_skip % SKIP_N == 0)
     display = frame.copy()
 
-    # ---- object mask straight from depth: anything clearly nearer than
-    # the empty belt (and not absurdly close, which is usually noise) ----
-    far_cutoff = BELT_DISTANCE_M - NEAR_MARGIN_M
-    mask = np.where((depth_image > MIN_OBJECT_DISTANCE_M) & (depth_image < far_cutoff), 255, 0).astype(np.uint8)
+    if run_rembg:
+        scale = DOWNSCALE_WIDTH / w_frame
+        small = cv2.resize(frame, (DOWNSCALE_WIDTH, int(h_frame * scale)))
 
-    kernel = np.ones((5, 5), np.uint8)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+        rgba = remove(small, session=rembg_session, only_mask=False)
+        alpha_small = rgba[:, :, 3]
+        alpha = cv2.resize(alpha_small, (w_frame, h_frame), interpolation=cv2.INTER_LINEAR)
 
-    # ---- mask OUT the QR region so it can't be picked as "the package" ----
-    if qr_mask_pts is not None:
-        qr_block = np.zeros(mask.shape, dtype=np.uint8)
-        cv2.fillPoly(qr_block, [qr_mask_pts], 255)
-        qr_block = cv2.dilate(qr_block, np.ones((QR_MASK_PAD_PX, QR_MASK_PAD_PX), np.uint8))
-        mask[qr_block == 255] = 0
-        cv2.polylines(display, [qr_mask_pts], True, (255, 0, 0), 2)  # blue outline = masked QR
+        _, mask = cv2.threshold(alpha, 30, 255, cv2.THRESH_BINARY)
 
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        kernel = np.ones((5, 5), np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
 
-    seen_ids = set()
-    largest_area = -1
-    largest_tid = None
-    for c in contours:
-        area_px = cv2.contourArea(c)
-        if area_px < frame_area * (MIN_AREA_PERCENT / 100.0):
-            continue
+        # ---- strip out shadows: keep only pixels actually raised off the belt ----
+        depth_image = np.asanyarray(depth_frame.get_data()).astype(np.float32) * depth_scale
+        depth_obj_mask = ((depth_image > 0) &
+                           (depth_image < (BELT_DISTANCE_M - MIN_HEIGHT_M))).astype(np.uint8) * 255
+        mask = cv2.bitwise_and(mask, depth_obj_mask)
 
-        rect = cv2.minAreaRect(c)
-        (cx, cy), (rw, rh), angle = rect
-        tid, (cx, cy, rw, rh, angle) = match_and_smooth(cx, cy, rw, rh, angle)
-        seen_ids.add(tid)
+        # ---- mask OUT the QR region so it can't be picked as "the package" ----
+        if qr_mask_pts is not None:
+            qr_block = np.zeros(mask.shape, dtype=np.uint8)
+            cv2.fillPoly(qr_block, [qr_mask_pts], 255)
+            qr_block = cv2.dilate(qr_block, np.ones((QR_MASK_PAD_PX, QR_MASK_PAD_PX), np.uint8))
+            mask[qr_block == 255] = 0
+            cv2.polylines(display, [qr_mask_pts], True, (255, 0, 0), 2)  # blue outline = masked QR
 
-        box = np.intp(cv2.boxPoints(((cx, cy), (rw, rh), angle)))
-        cv2.drawContours(display, [box], 0, (0, 0, 255), 2)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-        width_cm = rw / pixels_per_cm
-        height_cm_dim = rh / pixels_per_cm
-        area_cm2 = width_cm * height_cm_dim
+        seen_ids = set()
+        largest_area = -1
+        largest_tid = None
+        for c in contours:
+            area_px = cv2.contourArea(c)
+            if area_px < frame_area * (MIN_AREA_PERCENT / 100.0):
+                continue
 
-        label_pos = (int(cx - rw / 2), max(20, int(cy - rh / 2) - 10))
-        cv2.putText(display, f"ID{tid}: {width_cm:.2f} x {height_cm_dim:.2f} cm",
-                    label_pos, cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
-        cv2.putText(display, f"Area: {area_cm2:.2f} cm2",
-                    (label_pos[0], label_pos[1] + int(rh) + 20),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
+            rect = cv2.minAreaRect(c)
+            (cx, cy), (rw, rh), angle = rect
+            tid, (cx, cy, rw, rh, angle) = match_and_smooth(cx, cy, rw, rh, angle)
+            seen_ids.add(tid)
 
-        if area_px > largest_area:
-            largest_area = area_px
-            largest_tid = tid
-            current_length_cm = max(width_cm, height_cm_dim)
-            current_width_cm = min(width_cm, height_cm_dim)
-            current_center_px = (int(cx), int(cy))
+            # ---- pixel size -> real-world cm using averaged depth at this object + intrinsics ----
+            obj_depth_m = get_avg_distance(depth_frame, int(cx), int(cy))
+            if obj_depth_m > 0:
+                width_cm = (rw * obj_depth_m / FX) * 100
+                height_cm_dim = (rh * obj_depth_m / FY) * 100
+                obj_height_cm = max(0.0, (BELT_DISTANCE_M - obj_depth_m) * 100)
+            else:
+                width_cm = 0.0
+                height_cm_dim = 0.0
+                obj_height_cm = 0.0
 
-    for tid in list(tracked.keys()):
-        if tid not in seen_ids:
-            del tracked[tid]
+            # ---- sanity filter: skip obviously bad reads (dropouts/noise) ----
+            if not (MIN_DIM_CM <= width_cm <= MAX_DIM_CM and
+                    MIN_DIM_CM <= height_cm_dim <= MAX_DIM_CM):
+                continue
+
+            area_cm2 = width_cm * height_cm_dim
+
+            box = np.intp(cv2.boxPoints(((cx, cy), (rw, rh), angle)))
+            cv2.drawContours(display, [box], 0, (0, 0, 255), 2)
+
+            label_pos = (int(cx - rw / 2), max(20, int(cy - rh / 2) - 10))
+            cv2.putText(display, f"ID{tid}: {width_cm:.2f} x {height_cm_dim:.2f} cm",
+                        label_pos, cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
+            cv2.putText(display, f"Area: {area_cm2:.2f} cm2",
+                        (label_pos[0], label_pos[1] + int(rh) + 20),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
+            cv2.putText(display, f"Height: {obj_height_cm:.2f} cm",
+                        (label_pos[0], label_pos[1] + int(rh) + 40),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
+
+            if area_px > largest_area:
+                largest_area = area_px
+                largest_tid = tid
+                current_length_cm = max(width_cm, height_cm_dim)
+                current_width_cm = min(width_cm, height_cm_dim)
+                current_height_cm = obj_height_cm
+                current_center_px = (int(cx), int(cy))
+
+        for tid in list(tracked.keys()):
+            if tid not in seen_ids:
+                del tracked[tid]
+
+        last_result_frame = display
+    elif last_result_frame is not None:
+        display = last_result_frame
 
     # ----------------------------
     # Scan-interval check: QR + weight + height + volume + density
@@ -277,15 +304,8 @@ while True:
             print(f"Length : {current_length_cm:.2f} cm")
             print(f"Width  : {current_width_cm:.2f} cm")
 
-            # ---- Height from RealSense depth at the object's center ----
-            height_cm = 0.0
-            if current_center_px is not None:
-                px, py = current_center_px
-                obj_distance_m = depth_frame.get_distance(px, py)
-                if obj_distance_m > 0:
-                    height_cm = max(0.0, (BELT_DISTANCE_M - obj_distance_m) * 100)
-                else:
-                    print("[WARN] No valid depth reading at object center -- check lighting/range")
+            # ---- Height already computed from depth in the rembg loop above ----
+            height_cm = current_height_cm
             print(f"Height : {height_cm:.2f} cm")
 
             volume_cm3 = current_length_cm * current_width_cm * height_cm
@@ -345,30 +365,20 @@ while True:
         last_scan_time = current_time
 
     lines = [
-        f"SCALE: {pixels_per_cm:.2f} px/cm   UNITS: cm",
         f"MIN AREA%: {MIN_AREA_PERCENT:.2f}   OBJECTS TRACKED: {len(tracked)}",
         f"QR: {'DETECTED' if qr_result else 'none'}",
-        "C=CALIBRATE  -/+=MINAREA  Q=QUIT",
+        "-/+=MINAREA  Q=QUIT",
     ]
-    if config_mode:
-        lines.append("CONFIG: click point 1" if cal_click_1 is None else "CONFIG: click point 2")
     y0 = 20
     for line in lines:
         cv2.putText(display, line, (10, y0), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1, cv2.LINE_AA)
         y0 += 22
-
-    if config_mode and cal_click_1:
-        cv2.circle(display, cal_click_1, 5, (0, 0, 255), -1)
 
     cv2.imshow(framename, display)
 
     key = cv2.waitKey(1) & 0xFF
     if key == ord('q'):
         break
-    elif key == ord('c'):
-        config_mode = True
-        cal_click_1 = None
-        print("CONFIG: click two points a known distance apart.")
     elif key == ord('-'):
         MIN_AREA_PERCENT = max(0.01, MIN_AREA_PERCENT - 0.05)
     elif key == ord('='):

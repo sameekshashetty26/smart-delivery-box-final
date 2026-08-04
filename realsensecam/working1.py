@@ -8,9 +8,6 @@ import zxingcpp
 import pyrealsense2 as rs
 from rembg import remove, new_session
 
-
-
-
 # ============================================================
 # DropGuard -- integrated pipeline
 # - rembg (U2Net) segments the package regardless of background clutter
@@ -147,6 +144,7 @@ DENSITY_MAX = 3.0
 # ----------------------------
 pipeline = rs.pipeline()
 rs_cfg = rs.config()
+
 rs_cfg.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
 rs_cfg.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
 
@@ -160,7 +158,7 @@ align = rs.align(rs.stream.color)
 # distance from the camera straight down to the empty belt/table, in meters.
 # measure this once with nothing on the belt (RealSense viewer, or just
 # print depth_frame.get_distance(cx, cy) at the center pixel) and set it here.
-BELT_DISTANCE_M = 0.50
+BELT_DISTANCE_M = 0.4140
 
 framename = "DropGuard"
 cv2.namedWindow(framename)
